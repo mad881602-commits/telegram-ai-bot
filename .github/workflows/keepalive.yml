@@ -1,0 +1,13 @@
+name: keep-alive
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: ping the bot so the free instance does not sleep
+        run: curl -fsS -m 25 https://telegram-ai-bot-pe9g.onrender.com/ || true

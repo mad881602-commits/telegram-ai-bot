@@ -387,8 +387,7 @@ async def show_files_menu(message, edit: bool = False) -> None:
 async def on_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if already_handled(update):
         return
-    if not allowed(update):
-        return
+    # the files library is open to anyone with the bot link
     await show_files_menu(update.message)
 
 
@@ -527,9 +526,6 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if already_handled(update):
         return
-    if not allowed(update):
-        await update.message.reply_text("البوت ده خاص، مش مسموح لك تستخدمه.")
-        return
     await update.message.reply_text(
         f"أهلًا! أنا {BOT_NAME} 🤖\n"
         "اتكلم معايا بأي حاجة، وأنا فاكر اللي قلته قبل كده في نفس المحادثة.\n"
@@ -555,7 +551,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.message.text:
         return
     if not allowed(update):
-        await update.message.reply_text("البوت ده خاص، مش مسموح لك تستخدمه.")
+        await update.message.reply_text(
+            "الشات الذكي خاص بحسام 🙏\nلو عايز ملفات الدراسة اضغط /files"
+        )
         return
 
     chat_id = update.effective_chat.id

@@ -68,6 +68,12 @@ ALLOWED = {
 ADMIN_IDS = {
     int(x) for x in os.environ.get("ADMIN_USER_IDS", "").replace(" ", "").split(",") if x
 }
+# who may open the study-files library (empty = everyone with the bot link)
+FILES_ALLOWED = {
+    int(x)
+    for x in os.environ.get("FILES_ALLOWED_USER_IDS", "").replace(" ", "").split(",")
+    if x
+}
 OWNER_CHAT_ID = int(os.environ.get("OWNER_CHAT_ID", "0") or 0)
 HISTORY_TURNS = int(os.environ.get("HISTORY_TURNS", "12"))
 PORT = int(os.environ.get("PORT", "8080"))
@@ -208,6 +214,14 @@ def allowed(update: Update) -> bool:
         return True
     user = update.effective_user
     return bool(user and user.id in ALLOWED)
+
+
+def files_allowed(update: Update) -> bool:
+    """Gate the study-files library when FILES_ALLOWED_USER_IDS is set."""
+    if not FILES_ALLOWED:
+        return True
+    user = update.effective_user
+    return bool(user and user.id in FILES_ALLOWED)
 
 
 # -------------------------------------------------------------------- files
@@ -373,6 +387,7 @@ def kb_numbers(branch: str, subject: str, up_to: int = 20) -> InlineKeyboardMark
 
 
 FILES_HINT = "📚 الملفات"
+FILES_CLOSED_TEXT = "الملفات دي مش متاحة للحساب ده 🙏"
 
 
 async def show_files_menu(message, edit: bool = False) -> None:
@@ -387,7 +402,9 @@ async def show_files_menu(message, edit: bool = False) -> None:
 async def on_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if already_handled(update):
         return
-    # the files library is open to anyone with the bot link
+    if not files_allowed(update):
+        await update.message.reply_text(FILES_CLOSED_TEXT)
+        return
     await show_files_menu(update.message)
 
 
@@ -396,6 +413,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     data = query.data or ""
     await query.answer()
     if not data.startswith("F:"):
+        return
+    if not files_allowed(update):
+        await query.edit_message_text(FILES_CLOSED_TEXT)
         return
     parts = data.split(":")
     chat_id = update.effective_chat.id

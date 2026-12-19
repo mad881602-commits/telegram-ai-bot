@@ -285,11 +285,13 @@ def main() -> None:
             port=PORT,
             url_path=TELEGRAM_TOKEN,
             webhook_url=f"{WEBHOOK_URL}/{TELEGRAM_TOKEN}",
-            drop_pending_updates=True,
+            drop_pending_updates=False,
         )
     else:
         log.info("starting in long-polling mode")
-        app.run_polling(drop_pending_updates=True)
+        # keep messages sent while the free instance was asleep: Telegram queues them
+        # and they get answered as soon as the service wakes up
+        app.run_polling(drop_pending_updates=False)
 
 
 if __name__ == "__main__":

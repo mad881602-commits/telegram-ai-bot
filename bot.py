@@ -77,6 +77,25 @@ GEMINI_API_KEY = read_api_key()
 history: dict[int, deque] = defaultdict(lambda: deque(maxlen=HISTORY_TURNS))
 chat_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
+_seen_ids: deque = deque(maxlen=1000)
+_seen_set: set = set()
+
+
+def already_handled(update: Update) -> bool:
+    """Telegram re-delivers an update when the reply is slow (e.g. the free
+    instance was asleep and is still booting). Answer each update id once."""
+    uid = getattr(update, "update_id", None)
+    if uid is None:
+        return False
+    if uid in _seen_set:
+        log.info("duplicate update %s ignored", uid)
+        return True
+    if len(_seen_ids) == _seen_ids.maxlen:
+        _seen_set.discard(_seen_ids[0])
+    _seen_ids.append(uid)
+    _seen_set.add(uid)
+    return False
+
 _client: httpx.AsyncClient | None = None
 
 
@@ -171,6 +190,8 @@ def allowed(update: Update) -> bool:
 
 
 async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if already_handled(update):
+        return
     if not allowed(update):
         return
     await update.message.reply_text(
@@ -181,6 +202,8 @@ async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def on_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if already_handled(update):
+        return
     if not allowed(update):
         return
     history.pop(update.effective_chat.id, None)
@@ -188,6 +211,8 @@ async def on_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if already_handled(update):
+        return
     if not update.message or not update.message.text:
         return
     if not allowed(update):
@@ -214,6 +239,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def on_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if already_handled(update):
+        return
     if update.message and allowed(update):
         await update.message.reply_text(
             "أنا بفهم الكلام المكتوب بس دلوقتي. اكتب لي اللي عايزه 🙏"
@@ -252,6 +279,9 @@ async def health_server() -> None:
 
 
 async def start_health(context: ContextTypes.DEFAULT_TYPE) -> None:
+    if WEBHOOK_URL:
+        # in webhook mode python-telegram-bot runs its own HTTP server on PORT
+        return
     asyncio.create_task(health_server())
 
 

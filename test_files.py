@@ -255,6 +255,17 @@ async def main() -> int:
         print("FAIL: item not stored:", stored)
         return 1
 
+    labels = [button.text for row in sb.kb_items("lectures", "zoo").inline_keyboard for button in row]
+    if "ملف 3" not in labels:
+        print("FAIL: legacy item without a custom title lost its fallback label:", labels)
+        return 1
+    sb.index.put("lectures", "zoo", "3", "REALFILEID_ABC", "نبات محاضرة 3.pdf", title="المحاضرة الثالثة")
+    sb.index.put("lectures", "zoo", "3", "REALFILEID_ABC", "نبات محاضرة 3.pdf")
+    labels = [button.text for row in sb.kb_items("lectures", "zoo").inline_keyboard for button in row]
+    if "المحاضرة الثالثة" not in labels or "ملف 3" in labels:
+        print("FAIL: custom title is not shown or was lost on update:", labels)
+        return 1
+
     index_docs = [d for d in STATE["documents"] if d[1].startswith("فهرس")]
     if not index_docs:
         print("FAIL: the index document was never uploaded")

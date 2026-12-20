@@ -24,6 +24,9 @@ keyboard. No inline buttons under a message for browsing.
 
 - Main keyboard: one button per subject + القائمة الرئيسية. At most 20 buttons,
   2-3 in a row.
+- Subject, branch, navigation, and file buttons display a leading emoji. The
+  emoji is presentation-only: taps map back to the original subject/branch keys
+  and file titles, so the pinned index stays unchanged.
 - Subject → محاضرات / سكاشن (only the sections that hold files).
 - Section → one button per file, labelled with the index `title` (falling back to
   `ملف N`), plus رجوع and القائمة الرئيسية. More than 15 files in one subject

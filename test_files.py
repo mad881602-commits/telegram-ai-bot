@@ -182,7 +182,7 @@ def check_keyboard(keyboard, where):
     for row in keyboard:
         if not 2 <= len(row) <= 3:
             raise AssertionError(f"{where}: row with {len(row)} buttons: {row}")
-    if "القائمة الرئيسية" not in flat:
+    if not any(label == "القائمة الرئيسية" or label.endswith(" القائمة الرئيسية") for label in flat):
         raise AssertionError(f"{where}: no القائمة الرئيسية button: {keyboard}")
     return flat
 
@@ -219,7 +219,7 @@ async def main() -> int:
 
     async def send(update_json):
         await app.process_update(Update.de_json(update_json, app.bot))
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(0.01)
 
     def msg(uid, text=None, document=None, user=555):
         m = {
@@ -267,14 +267,14 @@ async def main() -> int:
     for uid, command in ((1, "/start"), (2, "/files")):
         await send(msg(uid, text=command))
         flat = check_keyboard(last()["keyboard"], command)
-        if "علم حيوان" not in flat:
+        if sb.subject_button_label("zoo") not in flat:
             print(f"FAIL: {command} keyboard has no subject buttons:", flat)
             return 1
 
     # subject -> محاضرات/سكاشن
     await send(msg(3, text="علم حيوان"))
     flat = check_keyboard(last()["keyboard"], "subject")
-    if "محاضرات" not in flat or "سكاشن" not in flat:
+    if sb.branch_button_label("lectures") not in flat or sb.branch_button_label("sections") not in flat:
         print("FAIL: subject did not offer محاضرات/سكاشن:", flat)
         return 1
 
@@ -340,10 +340,10 @@ async def main() -> int:
     await send(msg(10, text="علم حيوان"))
     await send(msg(11, text="محاضرات"))
     flat = check_keyboard(last()["keyboard"], "files")
-    if "المحاضرة الثالثة" not in flat:
+    if sb.item_button_label("المحاضرة الثالثة") not in flat:
         print("FAIL: the file title is not on the keyboard:", flat)
         return 1
-    await send(msg(12, text="المحاضرة الثالثة"))
+    await send(msg(12, text=sb.item_button_label("المحاضرة الثالثة")))
     sent = [d for d in STATE["documents"] if d[0] == "REALFILEID_ABC"]
     if not sent:
         print("FAIL: tapping the file name did not send the stored PDF")
@@ -356,13 +356,92 @@ async def main() -> int:
     # رجوع goes back one step, القائمة الرئيسية goes home
     await send(msg(13, text="رجوع"))
     flat = check_keyboard(last()["keyboard"], "back")
-    if "محاضرات" not in flat or "المحاضرة الثالثة" in flat:
+    if sb.branch_button_label("lectures") not in flat or sb.item_button_label("المحاضرة الثالثة") in flat:
         print("FAIL: رجوع did not go back to the محاضرات/سكاشن step:", flat)
         return 1
-    await send(msg(14, text="القائمة الرئيسية"))
+    await send(msg(14, text=sb.HOME_BUTTON_LABEL))
     flat = check_keyboard(last()["keyboard"], "home")
-    if "علم حيوان" not in flat:
+    if sb.subject_button_label("zoo") not in flat:
         print("FAIL: القائمة الرئيسية did not return to the subject list:", flat)
+        return 1
+
+    # Exercise every generated file button against a fixture with 57 entries.
+    # The file IDs and original titles in the index must remain untouched.
+    sb.index.data["items"] = {}
+    combos = [(branch, subject) for branch in sb.BRANCHES for subject, _ in sb.SUBJECTS]
+    fixture = []
+    for number in range(1, 58):
+        branch, subject = ("lectures", "zoo") if number <= 17 else combos[(number - 18) % len(combos)]
+        title = f"اختبار ملف {number}"
+        file_id = f"FIXTURE_FILE_{number}"
+        sb.index.put(branch, subject, str(number), file_id, f"original-{number}.pdf", title=title)
+        fixture.append((branch, subject, str(number), file_id, title))
+
+    index_snapshot = json.dumps(sb.index.data, ensure_ascii=False, sort_keys=True)
+    await send(msg(100, text="/files"))
+    flat = check_keyboard(last()["keyboard"], "57-file main menu")
+    for subject_key, _ in sb.SUBJECTS:
+        if sb.subject_button_label(subject_key) not in flat:
+            print("FAIL: missing emoji subject button:", subject_key, flat)
+            return 1
+
+    # The direct-branch fallback also renders and resolves emoji subject labels.
+    sb.nav.pop(555, None)
+    await send(msg(101, text=sb.branch_button_label("sections")))
+    flat = check_keyboard(last()["keyboard"], "branch-to-subject fallback")
+    if sb.subject_button_label("botany") not in flat:
+        print("FAIL: branch fallback did not show an emoji subject button:", flat)
+        return 1
+    await send(msg(102, text=sb.subject_button_label("botany")))
+    if sb.branch_button_label("sections") not in [label for row in last()["keyboard"] for label in row]:
+        print("FAIL: emoji subject button did not resolve to its branch menu")
+        return 1
+    sb.nav.pop(555, None)
+    await send(msg(103, text=sb.item_button_label("اختبار ملف 1")))
+    if not any(doc[0] == "FIXTURE_FILE_1" for doc in STATE["documents"]):
+        print("FAIL: emoji file label did not resolve after navigation state was cleared")
+        return 1
+
+    uid = 200
+    for branch, subject, number, file_id, title in fixture:
+        # Select the correct subject and branch using the exact emoji button text.
+        await send(msg(uid, text=sb.subject_button_label(subject)))
+        uid += 1
+        branch_keyboard = check_keyboard(last()["keyboard"], "subject branch menu")
+        if sb.branch_button_label(branch) not in branch_keyboard:
+            print("FAIL: subject mapped to wrong branch menu:", subject, branch_keyboard)
+            return 1
+        await send(msg(uid, text=sb.branch_button_label(branch)))
+        uid += 1
+        entries = sb.item_entries(branch, subject)
+        pages = max(1, (len(entries) + sb.ITEMS_PER_PAGE - 1) // sb.ITEMS_PER_PAGE)
+        target_page = next(i for i, entry in enumerate(entries) if entry[0] == number) // sb.ITEMS_PER_PAGE
+        for page in range(pages):
+            flat = check_keyboard(last()["keyboard"], "file keyboard")
+            if page != target_page:
+                if page < target_page:
+                    await send(msg(uid, text=sb.NEXT_BUTTON_LABEL))
+                else:
+                    await send(msg(uid, text=sb.PREV_BUTTON_LABEL))
+                uid += 1
+                flat = check_keyboard(last()["keyboard"], "paged file keyboard")
+            if page == target_page:
+                label = sb.item_button_label(title)
+                if label not in flat:
+                    print("FAIL: missing file button:", label, flat)
+                    return 1
+                await send(msg(uid, text=label))
+                uid += 1
+                if not any(doc[0] == file_id for doc in STATE["documents"]):
+                    print("FAIL: emoji file button sent the wrong file ID:", title, file_id)
+                    return 1
+                check_keyboard(last()["keyboard"], "keyboard after file delivery")
+        # Reset state before the next fixture item by returning through the home button.
+        await send(msg(uid, text=sb.HOME_BUTTON_LABEL))
+        uid += 1
+
+    if json.dumps(sb.index.data, ensure_ascii=False, sort_keys=True) != index_snapshot:
+        print("FAIL: display/navigation changed the index data")
         return 1
 
     # ordinary text still goes to the AI (no key in tests -> setup hint)
@@ -371,7 +450,7 @@ async def main() -> int:
     if len(STATE["messages"]) == before:
         print("FAIL: plain chat got no answer")
         return 1
-    if "القائمة الرئيسية" in (last()["keyboard"] or []):
+    if sb.HOME_BUTTON_LABEL in (last()["keyboard"] or []):
         print("FAIL: a chat answer replaced the keyboard")
         return 1
 

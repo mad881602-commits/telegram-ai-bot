@@ -315,8 +315,14 @@ class TelegramIndex:
             subject, {}
         )
 
-    def put(self, branch: str, subject: str, number: str, file_id: str, name: str):
-        self.items(branch, subject)[number] = {"fid": file_id, "name": name}
+    def put(self, branch: str, subject: str, number: str, file_id: str, name: str, title=None):
+        items = self.items(branch, subject)
+        existing_title = items.get(number, {}).get("title")
+        entry = {"fid": file_id, "name": name}
+        selected_title = title if title is not None else existing_title
+        if selected_title is not None:
+            entry["title"] = selected_title
+        items[number] = entry
 
     def get(self, branch: str, subject: str, number: str):
         return self.items(branch, subject).get(number)
@@ -361,8 +367,10 @@ def kb_items(branch: str, subject: str) -> InlineKeyboardMarkup:
     numbers = sorted(index.items(branch, subject).keys(), key=lambda x: int(x))
     rows, row = [], []
     for num in numbers:
+        item = index.get(branch, subject, num) or {}
+        label = item.get("title") or f"ملف {num}"
         row.append(
-            InlineKeyboardButton(f"ملف {num}", callback_data=f"F:f:{branch}:{subject}:{num}")
+            InlineKeyboardButton(label, callback_data=f"F:f:{branch}:{subject}:{num}")
         )
         if len(row) == 4:
             rows.append(row)

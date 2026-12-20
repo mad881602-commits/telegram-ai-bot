@@ -53,6 +53,8 @@ from telegram.ext import (
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s | %(message)s", level=logging.INFO
 )
+# httpx logs full request URLs at INFO, which can contain Telegram's bot token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("tgbot")
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
@@ -84,7 +86,7 @@ WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip().rstrip("/")
 API_BASE = os.environ.get(
     "GEMINI_API_BASE", "https://generativelanguage.googleapis.com/v1beta"
 )
-BUILD_VERSION = os.environ.get("BUILD_VERSION", "reply-keyboard-2026-12-20").strip()
+BUILD_VERSION = os.environ.get("BUILD_VERSION", "emoji-reply-keyboard-2026-12-20").strip()
 
 SYSTEM_PROMPT = f"""انت {BOT_NAME}، مساعد ذكي بتكلم المستخدم بالعامية المصرية.
 - ردودك قصيرة وطبيعية زي ما الأصحاب بيتكلموا، من غير فصحى ولا كلام رسمي.
@@ -255,6 +257,24 @@ HOME_LABEL = "القائمة الرئيسية"
 BACK_LABEL = "رجوع"
 NEXT_LABEL = "التالي"
 PREV_LABEL = "السابق"
+HOME_BUTTON_LABEL = "🏠 " + HOME_LABEL
+BACK_BUTTON_LABEL = "↩️ " + BACK_LABEL
+NEXT_BUTTON_LABEL = "➡️ " + NEXT_LABEL
+PREV_BUTTON_LABEL = "⬅️ " + PREV_LABEL
+SUBJECT_EMOJI = {
+    "zoo": "🐾",
+    "botany": "🌱",
+    "econ": "💰",
+    "met": "🌦️",
+    "geophys": "🌍",
+    "sport": "➗",
+    "stats": "📊",
+    "org": "🧪",
+    "inorg": "⚗️",
+    "insects": "🦋",
+}
+BRANCH_EMOJI = {"lectures": "📚", "sections": "📝", "drive": "📎"}
+ITEM_EMOJI = "📄"
 MAX_BUTTONS = 20          # Telegram allows more, but keep every keyboard small
 ITEMS_PER_PAGE = 15       # + 2 paging + 2 nav = 19 buttons at most
 
@@ -433,22 +453,34 @@ def subject_branches(subject: str) -> list:
     return keys or list(BRANCHES)
 
 
+def subject_button_label(key: str) -> str:
+    return f"{SUBJECT_EMOJI.get(key, '📚')} {subject_label(key)}"
+
+
+def branch_button_label(key: str) -> str:
+    return f"{BRANCH_EMOJI.get(key, '📚')} {branch_label(key)}"
+
+
+def item_button_label(label: str) -> str:
+    return f"{ITEM_EMOJI} {label}"
+
+
 def kb_main_reply() -> ReplyKeyboardMarkup:
     """Fixed keyboard under the chat: a button per subject + القائمة الرئيسية."""
-    labels = [subject_label(key) for key in menu_subjects()] + [HOME_LABEL]
+    labels = [subject_button_label(key) for key in menu_subjects()] + [HOME_BUTTON_LABEL]
     return rkb(pack_rows(labels))
 
 
 def kb_branch_reply(subject: str) -> ReplyKeyboardMarkup:
-    labels = [branch_label(key) for key in subject_branches(subject)]
-    labels += [BACK_LABEL, HOME_LABEL]
+    labels = [branch_button_label(key) for key in subject_branches(subject)]
+    labels += [BACK_BUTTON_LABEL, HOME_BUTTON_LABEL]
     return rkb(pack_rows(labels))
 
 
 def kb_subjects_reply(branch: str) -> ReplyKeyboardMarkup:
     keys = index.subject_keys(branch) if index else []
     keys = keys or [key for key, _ in SUBJECTS]
-    labels = [subject_label(key) for key in keys] + [BACK_LABEL, HOME_LABEL]
+    labels = [subject_button_label(key) for key in keys] + [BACK_BUTTON_LABEL, HOME_BUTTON_LABEL]
     return rkb(pack_rows(labels))
 
 
@@ -456,12 +488,12 @@ def kb_items_reply(branch: str, subject: str, page: int = 0) -> ReplyKeyboardMar
     entries = item_entries(branch, subject)
     pages = max(1, (len(entries) + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE)
     page = max(0, min(page, pages - 1))
-    labels = [label for _, label in entries[page * ITEMS_PER_PAGE : (page + 1) * ITEMS_PER_PAGE]]
+    labels = [item_button_label(label) for _, label in entries[page * ITEMS_PER_PAGE : (page + 1) * ITEMS_PER_PAGE]]
     if page > 0:
-        labels.append(PREV_LABEL)
+        labels.append(PREV_BUTTON_LABEL)
     if page < pages - 1:
-        labels.append(NEXT_LABEL)
-    labels += [BACK_LABEL, HOME_LABEL]
+        labels.append(NEXT_BUTTON_LABEL)
+    labels += [BACK_BUTTON_LABEL, HOME_BUTTON_LABEL]
     return rkb(pack_rows(labels))
 
 
@@ -600,21 +632,23 @@ async def handle_menu_text(update: Update, context: ContextTypes.DEFAULT_TYPE, t
     state = nav.get(chat_id) or {}
     subjects = menu_subjects()
 
-    if text == HOME_LABEL:
+    if text in (HOME_LABEL, HOME_BUTTON_LABEL):
         nav.pop(chat_id, None)
         await show_main_menu(message)
         return True
 
-    # 1) subject button -> محاضرات / سكاشن
+    # Map displayed labels (including their emoji) back to the stable index keys.
+    # Keep the raw labels as aliases so a keyboard already open during deploy
+    # continues to work until /start or /files refreshes it.
     for key in subjects:
-        if text == subject_label(key):
+        if text in (subject_label(key), subject_button_label(key)):
             nav[chat_id] = {"subject": key, "page": 0}
             await show_branches(message, key)
             return True
 
-    # 2) branch button -> the files
+    # Branch labels are presentation only; branch keys remain unchanged.
     for key, label in BRANCHES.items():
-        if text == label:
+        if text in (label, branch_button_label(key)):
             subject = state.get("subject")
             if subject and index and index.peek(key, subject):
                 nav[chat_id] = {"subject": subject, "branch": key, "page": 0}
@@ -629,7 +663,7 @@ async def handle_menu_text(update: Update, context: ContextTypes.DEFAULT_TYPE, t
             )
             return True
 
-    if text == BACK_LABEL:
+    if text in (BACK_LABEL, BACK_BUTTON_LABEL):
         if state.get("subject") and state.get("branch"):
             nav[chat_id] = {"subject": state["subject"], "page": 0}
             await show_branches(message, state["subject"])
@@ -642,14 +676,14 @@ async def handle_menu_text(update: Update, context: ContextTypes.DEFAULT_TYPE, t
     branch = state.get("branch")
     if subject and branch:
         entries = item_entries(branch, subject)
-        if text in (NEXT_LABEL, PREV_LABEL):
-            step = 1 if text == NEXT_LABEL else -1
+        if text in (NEXT_LABEL, NEXT_BUTTON_LABEL, PREV_LABEL, PREV_BUTTON_LABEL):
+            step = 1 if text in (NEXT_LABEL, NEXT_BUTTON_LABEL) else -1
             page = max(0, state.get("page", 0) + step)
             nav[chat_id] = {"subject": subject, "branch": branch, "page": page}
             await show_items(message, branch, subject, page)
             return True
         for number, label in entries:
-            if text == label:
+            if text in (label, item_button_label(label)):
                 await send_study_file(message, context, branch, subject, number)
                 return True
 
@@ -660,7 +694,7 @@ async def handle_menu_text(update: Update, context: ContextTypes.DEFAULT_TYPE, t
         for branch_key in index.branch_keys():
             for subject_key in index.subject_keys(branch_key):
                 for number, label in item_entries(branch_key, subject_key):
-                    if text == label:
+                    if text in (label, item_button_label(label)):
                         hits.append((branch_key, subject_key, number))
     if len(hits) == 1:
         branch_key, subject_key, number = hits[0]

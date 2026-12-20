@@ -1,8 +1,8 @@
-"""End-to-end test of the files library inside the main bot.
+"""End-to-end test of the study-files library with the FIXED keyboard.
 
-Fake Telegram Bot API + the real handlers: menus, admin upload, storing the
-index as a pinned document, sending the PDF, and rebuilding the index after a
-restart.
+Fake Telegram Bot API + the real handlers: the main keyboard under the chat,
+subject -> محاضرات/سكاشن -> file name -> the PDF, the admin upload flow, the AI
+fallback for ordinary text, the keyboard-size rules and restart recovery.
 """
 
 import asyncio
@@ -19,8 +19,8 @@ os.environ.setdefault("ADMIN_USER_IDS", "555")
 os.environ.setdefault("OWNER_CHAT_ID", "555")
 
 STATE = {
-    "messages": [],
-    "documents": [],   # (document_param, caption, bytes)
+    "messages": [],     # {"text": ..., "keyboard": [[...]] or None}
+    "documents": [],    # (document_param, caption, bytes, keyboard)
     "files": {},
     "pinned": None,
     "counter": 0,
@@ -30,6 +30,22 @@ STATE = {
 def next_id():
     STATE["counter"] += 1
     return STATE["counter"]
+
+
+def parse_markup(raw):
+    if raw in (None, ""):
+        return None
+    if isinstance(raw, dict):
+        markup = raw
+    else:
+        try:
+            markup = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+    keyboard = markup.get("keyboard")
+    if not keyboard:
+        return None
+    return [[b if isinstance(b, str) else b.get("text", "") for b in row] for row in keyboard]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -88,13 +104,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._send({"id": 42, "is_bot": True, "first_name": "T", "username": "t"})
 
         if method in ("sendMessage", "editMessageText"):
-            STATE["messages"].append(params.get("text", ""))
+            text = params.get("text", "")
+            STATE["messages"].append(
+                {"text": text, "keyboard": parse_markup(params.get("reply_markup"))}
+            )
             return self._send(
                 {
                     "message_id": next_id(),
                     "date": 1_700_000_000,
                     "chat": {"id": int(params.get("chat_id", 0) or 0), "type": "private"},
-                    "text": params.get("text", ""),
+                    "text": text,
                 }
             )
 
@@ -103,7 +122,14 @@ class Handler(BaseHTTPRequestHandler):
             path = f"docs/{fid}"
             if file_bytes is not None:
                 STATE["files"][path] = file_bytes
-            STATE["documents"].append((params.get("document", fid), params.get("caption", ""), file_bytes))
+            STATE["documents"].append(
+                (
+                    params.get("document", fid),
+                    params.get("caption", ""),
+                    file_bytes,
+                    parse_markup(params.get("reply_markup")),
+                )
+            )
             return self._send(
                 {
                     "message_id": next_id(),
@@ -146,6 +172,21 @@ def serve() -> str:
     return f"http://127.0.0.1:{server.server_address[1]}/bot"
 
 
+def check_keyboard(keyboard, where):
+    """Every fixed keyboard: 2-3 buttons a row, at most 20 buttons, home button."""
+    if not keyboard:
+        raise AssertionError(f"{where}: no reply keyboard was sent")
+    flat = [b for row in keyboard for b in row]
+    if len(flat) > 20:
+        raise AssertionError(f"{where}: {len(flat)} buttons (max 20): {keyboard}")
+    for row in keyboard:
+        if not 2 <= len(row) <= 3:
+            raise AssertionError(f"{where}: row with {len(row)} buttons: {row}")
+    if "القائمة الرئيسية" not in flat:
+        raise AssertionError(f"{where}: no القائمة الرئيسية button: {keyboard}")
+    return flat
+
+
 async def main() -> int:
     base = serve()
     import bot as sb
@@ -178,7 +219,7 @@ async def main() -> int:
 
     async def send(update_json):
         await app.process_update(Update.de_json(update_json, app.bot))
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.4)
 
     def msg(uid, text=None, document=None, user=555):
         m = {
@@ -219,49 +260,59 @@ async def main() -> int:
             },
         }
 
-    # /files opens the menu
-    await send(msg(1, text="/files"))
-    if "اختار القسم" not in STATE["messages"][-1]:
-        print("FAIL: /files did not open the menu:", STATE["messages"][-1:])
+    def last():
+        return STATE["messages"][-1]
+
+    # /start and /files both open the fixed keyboard
+    for uid, command in ((1, "/start"), (2, "/files")):
+        await send(msg(uid, text=command))
+        flat = check_keyboard(last()["keyboard"], command)
+        if "علم حيوان" not in flat:
+            print(f"FAIL: {command} keyboard has no subject buttons:", flat)
+            return 1
+
+    # subject -> محاضرات/سكاشن
+    await send(msg(3, text="علم حيوان"))
+    flat = check_keyboard(last()["keyboard"], "subject")
+    if "محاضرات" not in flat or "سكاشن" not in flat:
+        print("FAIL: subject did not offer محاضرات/سكاشن:", flat)
         return 1
 
-    # branch -> subject with nothing stored
-    await send(cb(2, "F:b:lectures"))
-    if "اختار المادة" not in STATE["messages"][-1]:
-        print("FAIL: branch menu missing:", STATE["messages"][-1:])
+    # branch with nothing stored yet
+    await send(msg(4, text="محاضرات"))
+    if "مفيش ملفات" not in last()["text"]:
+        print("FAIL: empty branch not reported:", last())
         return 1
-    await send(cb(3, "F:s:lectures:zoo"))
-    if "مفيش ملفات" not in STATE["messages"][-1]:
-        print("FAIL: empty subject not reported:", STATE["messages"][-1:])
-        return 1
+    check_keyboard(last()["keyboard"], "empty branch")
 
     # a non-admin cannot upload
-    await send(msg(4, document="STRANGER", user=777))
+    await send(msg(5, document="STRANGER", user=777))
     if sb.pending.get(777):
         print("FAIL: a stranger was allowed to upload")
         return 1
 
-    # admin upload -> branch -> subject -> number
-    await send(msg(5, document="REALFILEID_ABC"))
+    # admin upload -> branch -> subject -> number (inline flow stays for uploads)
+    await send(msg(6, document="REALFILEID_ABC"))
     if not sb.pending.get(555):
         print("FAIL: admin upload was not accepted")
         return 1
-    await send(cb(6, "F:u:lectures"))
-    await send(cb(7, "F:us:lectures:zoo"))
-    await send(cb(8, "F:un:lectures:zoo:3"))
+    await send(cb(7, "F:u:lectures"))
+    await send(cb(8, "F:us:lectures:zoo"))
+    await send(cb(9, "F:un:lectures:zoo:3"))
 
     stored = sb.index.get("lectures", "zoo", "3")
     if not stored or stored["fid"] != "REALFILEID_ABC":
         print("FAIL: item not stored:", stored)
         return 1
 
-    labels = [button.text for row in sb.kb_items("lectures", "zoo").inline_keyboard for button in row]
+    # a file without a custom title keeps the "ملف N" fallback
+    labels = [label for _, label in sb.item_entries("lectures", "zoo")]
     if "ملف 3" not in labels:
-        print("FAIL: legacy item without a custom title lost its fallback label:", labels)
+        print("FAIL: legacy item without a title lost its fallback label:", labels)
         return 1
     sb.index.put("lectures", "zoo", "3", "REALFILEID_ABC", "نبات محاضرة 3.pdf", title="المحاضرة الثالثة")
     sb.index.put("lectures", "zoo", "3", "REALFILEID_ABC", "نبات محاضرة 3.pdf")
-    labels = [button.text for row in sb.kb_items("lectures", "zoo").inline_keyboard for button in row]
+    labels = [label for _, label in sb.item_entries("lectures", "zoo")]
     if "المحاضرة الثالثة" not in labels or "ملف 3" in labels:
         print("FAIL: custom title is not shown or was lost on update:", labels)
         return 1
@@ -285,11 +336,43 @@ async def main() -> int:
     }
     STATE["files"]["docs/FIDINDEX"] = index_docs[-1][2]
 
-    # the subject now lists the file, and pressing it sends the PDF
-    await send(cb(9, "F:s:lectures:zoo"))
-    await send(cb(10, "F:f:lectures:zoo:3"))
-    if not [d for d in STATE["documents"] if d[0] == "REALFILEID_ABC"]:
-        print("FAIL: pressing the item did not send the stored file")
+    # the fixed keyboard now walks subject -> branch -> file -> PDF
+    await send(msg(10, text="علم حيوان"))
+    await send(msg(11, text="محاضرات"))
+    flat = check_keyboard(last()["keyboard"], "files")
+    if "المحاضرة الثالثة" not in flat:
+        print("FAIL: the file title is not on the keyboard:", flat)
+        return 1
+    await send(msg(12, text="المحاضرة الثالثة"))
+    sent = [d for d in STATE["documents"] if d[0] == "REALFILEID_ABC"]
+    if not sent:
+        print("FAIL: tapping the file name did not send the stored PDF")
+        return 1
+    check_keyboard(sent[-1][3], "after the PDF")
+    if "المحاضرة الثالثة" not in sent[-1][1]:
+        print("FAIL: PDF caption lost the file name:", sent[-1][1])
+        return 1
+
+    # رجوع goes back one step, القائمة الرئيسية goes home
+    await send(msg(13, text="رجوع"))
+    flat = check_keyboard(last()["keyboard"], "back")
+    if "محاضرات" not in flat or "المحاضرة الثالثة" in flat:
+        print("FAIL: رجوع did not go back to the محاضرات/سكاشن step:", flat)
+        return 1
+    await send(msg(14, text="القائمة الرئيسية"))
+    flat = check_keyboard(last()["keyboard"], "home")
+    if "علم حيوان" not in flat:
+        print("FAIL: القائمة الرئيسية did not return to the subject list:", flat)
+        return 1
+
+    # ordinary text still goes to the AI (no key in tests -> setup hint)
+    before = len(STATE["messages"])
+    await send(msg(15, text="ازيك يا بوت"))
+    if len(STATE["messages"]) == before:
+        print("FAIL: plain chat got no answer")
+        return 1
+    if "القائمة الرئيسية" in (last()["keyboard"] or []):
+        print("FAIL: a chat answer replaced the keyboard")
         return 1
 
     # restart: a fresh index must rebuild itself from the pinned document
@@ -301,7 +384,7 @@ async def main() -> int:
         return 1
 
     await app.shutdown()
-    print("PASS: menus, admin upload, file delivery and restart recovery all work")
+    print("PASS: fixed keyboard menus, admin upload, file delivery, AI fallback and restart recovery all work")
     return 0
 
 

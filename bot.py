@@ -3,13 +3,15 @@
 Chat: every text message goes to Gemini (free tier) with the last few messages
 of the chat as context.
 
-Files: /files (or the 📚 button in /start) opens a button menu —
-محاضرات / سكاشن / ملخصات درايف دفعه ٢٠٢٢ → subject → numbered item → the PDF.
-The PDFs live on Telegram (the bot keeps their file_id, so nothing is stored or
-paid for), and the small index that maps subject+number to file_id is kept as a
-JSON document pinned in the owner's chat, so it survives restarts, redeploys and
-the free host going to sleep. The owner uploads a PDF straight into the chat and
-picks subject + number from buttons.
+Files: a fixed keyboard at the bottom of the chat (ReplyKeyboardMarkup, the same
+idea as the reference study bot) — محاضرات / سكاشن → subject → item name → the
+PDF. Tapping a button sends its text as an ordinary message, so the bot reads it
+like a normal message and answers with the next keyboard. /files and /start open
+the same menu. The PDFs live on Telegram (the bot keeps their file_id, so nothing
+is stored or paid for), and the small index that maps subject+number to file_id
+is kept as a JSON document pinned in the owner's chat, so it survives restarts,
+redeploys and the free host going to sleep. The owner uploads a PDF straight into
+the chat and picks branch + subject + number from buttons.
 
 Env vars:
   TELEGRAM_TOKEN   BotFather token (required)
@@ -35,6 +37,7 @@ import httpx
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
     Update,
 )
 from telegram.constants import ChatAction
@@ -81,13 +84,14 @@ WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip().rstrip("/")
 API_BASE = os.environ.get(
     "GEMINI_API_BASE", "https://generativelanguage.googleapis.com/v1beta"
 )
+BUILD_VERSION = os.environ.get("BUILD_VERSION", "reply-keyboard-2026-12-20").strip()
 
 SYSTEM_PROMPT = f"""انت {BOT_NAME}، مساعد ذكي بتكلم المستخدم بالعامية المصرية.
 - ردودك قصيرة وطبيعية زي ما الأصحاب بيتكلموا، من غير فصحى ولا كلام رسمي.
 - فاهم سياق المحادثة اللي فاتت واستخدمه (لو المستخدم قال "هو" أو "ده" اعرف هو بيقصد ايه).
 - لو مش متأكد من حاجة قول مش متأكد، وما تخترعش معلومات ولا أرقام.
 - ما تقولش انك موديل أو شركة، انت بس مساعد المستخدم.
-- لو حد سأل عن ملفات الدراسة قوله يفتح /files أو يضغط زرار 📚 الملفات.
+- لو حد سأل عن ملفات الدراسة قوله يفتح /files أو يضغط الأزرار اللي تحت الشات.
 - الإيموجي خفيف جدًا، ومن غير مقدمات طويلة."""
 
 
@@ -246,6 +250,14 @@ SUBJECTS = [
 SUBJECT_NAME = dict(SUBJECTS)
 EMPTY_INDEX = {"owner_id": None, "index_message_id": None, "items": {}}
 
+# --- fixed keyboard labels (they are sent back to the bot as plain messages) --
+HOME_LABEL = "القائمة الرئيسية"
+BACK_LABEL = "رجوع"
+NEXT_LABEL = "التالي"
+PREV_LABEL = "السابق"
+MAX_BUTTONS = 20          # Telegram allows more, but keep every keyboard small
+ITEMS_PER_PAGE = 15       # + 2 paging + 2 nav = 19 buttons at most
+
 
 class TelegramIndex:
     """Index JSON kept as a pinned document in the owner's chat."""
@@ -311,9 +323,30 @@ class TelegramIndex:
                     pass
 
     def items(self, branch: str, subject: str) -> dict:
+        """Writable view (used by the admin upload flow)."""
         return self.data.setdefault("items", {}).setdefault(branch, {}).setdefault(
             subject, {}
         )
+
+    def peek(self, branch: str, subject: str) -> dict:
+        """Read-only view: never creates empty branches/subjects."""
+        return (
+            (self.data.get("items") or {}).get(branch, {}).get(subject, {}) or {}
+        )
+
+    def branch_keys(self) -> list:
+        items = self.data.get("items") or {}
+        keys = [key for key in BRANCHES if any((items.get(key) or {}).values())]
+        if keys:
+            return keys
+        # index not loaded yet: offer every branch so the menu is never empty
+        return list(BRANCHES)
+
+    def subject_keys(self, branch: str) -> list:
+        items = (self.data.get("items") or {}).get(branch) or {}
+        known = [key for key, _ in SUBJECTS if items.get(key)]
+        extra = [key for key in items if key not in SUBJECT_NAME and items.get(key)]
+        return known + extra
 
     def put(self, branch: str, subject: str, number: str, file_id: str, name: str, title=None):
         items = self.items(branch, subject)
@@ -330,12 +363,109 @@ class TelegramIndex:
 
 index: TelegramIndex | None = None
 pending: dict = {}
+# chat_id -> {"branch": ..., "subject": ..., "page": N} for the fixed keyboard
+nav: dict = {}
 
 
 def is_admin(user_id) -> bool:
     if ADMIN_IDS:
         return user_id in ADMIN_IDS
     return bool(index and index.owner_id == user_id)
+
+
+def branch_label(key: str) -> str:
+    return BRANCHES.get(key, key)
+
+
+def subject_label(key: str) -> str:
+    return SUBJECT_NAME.get(key, key)
+
+
+# ------------------------------------------------------- fixed (reply) menus
+
+
+def rkb(rows: list) -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
+
+
+def item_entries(branch: str, subject: str) -> list:
+    """[(number, label)] sorted by number, labels taken from the index."""
+    items = index.peek(branch, subject) if index else {}
+    entries, used = [], set()
+    for number in sorted(items, key=lambda x: int(x)):
+        item = items.get(number) or {}
+        label = item.get("title") or f"ملف {number}"
+        if label in used:
+            label = f"{label} ({number})"
+        used.add(label)
+        entries.append((number, label))
+    return entries
+
+
+def pack_rows(labels: list, per_row: int = 3) -> list:
+    """2-3 buttons in every row: never leave a row with a single button."""
+    n = len(labels)
+    rows, i = [], 0
+    while n - i > per_row:
+        take = per_row
+        if n - i - take == 1 and per_row > 2:
+            take = per_row - 1
+        rows.append(labels[i : i + take])
+        i += take
+    rows.append(labels[i:])
+    return rows
+
+
+def menu_subjects() -> list:
+    """Main-keyboard buttons: subjects that actually hold at least one file."""
+    if not index:
+        return [key for key, _ in SUBJECTS]
+    keys = [key for key, _ in SUBJECTS if any(index.peek(b, key) for b in BRANCHES)]
+    # index still empty (first boot): show every subject so the menu works
+    return keys or [key for key, _ in SUBJECTS]
+
+
+def subject_branches(subject: str) -> list:
+    """محاضرات / سكاشن that hold files for this subject."""
+    if not index:
+        return list(BRANCHES)
+    keys = [branch for branch in BRANCHES if index.peek(branch, subject)]
+    return keys or list(BRANCHES)
+
+
+def kb_main_reply() -> ReplyKeyboardMarkup:
+    """Fixed keyboard under the chat: a button per subject + القائمة الرئيسية."""
+    labels = [subject_label(key) for key in menu_subjects()] + [HOME_LABEL]
+    return rkb(pack_rows(labels))
+
+
+def kb_branch_reply(subject: str) -> ReplyKeyboardMarkup:
+    labels = [branch_label(key) for key in subject_branches(subject)]
+    labels += [BACK_LABEL, HOME_LABEL]
+    return rkb(pack_rows(labels))
+
+
+def kb_subjects_reply(branch: str) -> ReplyKeyboardMarkup:
+    keys = index.subject_keys(branch) if index else []
+    keys = keys or [key for key, _ in SUBJECTS]
+    labels = [subject_label(key) for key in keys] + [BACK_LABEL, HOME_LABEL]
+    return rkb(pack_rows(labels))
+
+
+def kb_items_reply(branch: str, subject: str, page: int = 0) -> ReplyKeyboardMarkup:
+    entries = item_entries(branch, subject)
+    pages = max(1, (len(entries) + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE)
+    page = max(0, min(page, pages - 1))
+    labels = [label for _, label in entries[page * ITEMS_PER_PAGE : (page + 1) * ITEMS_PER_PAGE]]
+    if page > 0:
+        labels.append(PREV_LABEL)
+    if page < pages - 1:
+        labels.append(NEXT_LABEL)
+    labels += [BACK_LABEL, HOME_LABEL]
+    return rkb(pack_rows(labels))
+
+
+# ------------------------------------------------------- inline menus (upload)
 
 
 def kb_main() -> InlineKeyboardMarkup:
@@ -364,13 +494,10 @@ def kb_subjects(branch: str, upload: bool = False) -> InlineKeyboardMarkup:
 
 
 def kb_items(branch: str, subject: str) -> InlineKeyboardMarkup:
-    numbers = sorted(index.items(branch, subject).keys(), key=lambda x: int(x))
     rows, row = [], []
-    for num in numbers:
-        item = index.get(branch, subject, num) or {}
-        label = item.get("title") or f"ملف {num}"
+    for number, label in item_entries(branch, subject):
         row.append(
-            InlineKeyboardButton(label, callback_data=f"F:f:{branch}:{subject}:{num}")
+            InlineKeyboardButton(label, callback_data=f"F:f:{branch}:{subject}:{number}")
         )
         if len(row) == 4:
             rows.append(row)
@@ -396,15 +523,157 @@ def kb_numbers(branch: str, subject: str, up_to: int = 20) -> InlineKeyboardMark
 
 FILES_HINT = "📚 الملفات"
 FILES_CLOSED_TEXT = "الملفات دي مش متاحة للحساب ده 🙏"
+MENU_TEXT = "ملفات الدراسة — اختار القسم من الأزرار اللي تحت 👇"
 
 
-async def show_files_menu(message, edit: bool = False) -> None:
-    text = f"{BOT_NAME} — ملفات الدراسة:\nاختار القسم:"
-    markup = kb_main()
-    if edit:
-        await message.edit_message_text(text, reply_markup=markup)
-    else:
-        await message.reply_text(text, reply_markup=markup)
+async def show_main_menu(message) -> None:
+    await message.reply_text(
+        f"{BOT_NAME} — ملفات الدراسة:\nاختار المادة من الأزرار اللي تحت 👇",
+        reply_markup=kb_main_reply(),
+    )
+
+
+async def show_branches(message, subject: str) -> None:
+    await message.reply_text(
+        f"{subject_label(subject)} — عايز {BRANCHES['lectures']} ولا {BRANCHES['sections']}؟",
+        reply_markup=kb_branch_reply(subject),
+    )
+
+
+async def show_subjects(message, branch: str) -> None:
+    await message.reply_text(
+        f"{branch_label(branch)} — اختار المادة:", reply_markup=kb_subjects_reply(branch)
+    )
+
+
+async def show_items(message, branch: str, subject: str, page: int = 0) -> None:
+    entries = item_entries(branch, subject)
+    if not entries:
+        await message.reply_text(
+            f"{branch_label(branch)} / {subject_label(subject)} — مفيش ملفات مرفوعة لسه.",
+            reply_markup=kb_branch_reply(subject),
+        )
+        return
+    await message.reply_text(
+        f"{branch_label(branch)} / {subject_label(subject)} — اختار الملف:",
+        reply_markup=kb_items_reply(branch, subject, page),
+    )
+
+
+async def send_study_file(message, context: ContextTypes.DEFAULT_TYPE, branch: str,
+                          subject: str, number: str) -> None:
+    item = index.peek(branch, subject).get(number) if index else None
+    if not item:
+        await message.reply_text("الملف مش موجود 🙏", reply_markup=kb_main_reply())
+        return
+    chat_id = message.chat_id
+    page = (nav.get(chat_id) or {}).get("page", 0)
+    try:
+        await context.bot.send_chat_action(
+            chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT
+        )
+    except Exception:
+        pass
+    try:
+        await context.bot.send_document(
+            chat_id=chat_id,
+            document=item["fid"],
+            caption=(
+                f"{branch_label(branch)} · {subject_label(subject)} · "
+                f"{item.get('title') or item.get('name', number)}"
+            ),
+            reply_markup=kb_items_reply(branch, subject, page),
+        )
+    except Exception:
+        log.exception("could not send file %s/%s/%s", branch, subject, number)
+        await message.reply_text(
+            "الملف ده مش راضي يتبعت دلوقتي 🙏 جرّب تاني بعد شوية.",
+            reply_markup=kb_items_reply(branch, subject, page),
+        )
+
+
+async def handle_menu_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
+    """Answer a tap on the fixed keyboard. True = it was a menu button, False =
+    ordinary chat that goes to the AI."""
+    message = update.message
+    chat_id = update.effective_chat.id
+    state = nav.get(chat_id) or {}
+    subjects = menu_subjects()
+
+    if text == HOME_LABEL:
+        nav.pop(chat_id, None)
+        await show_main_menu(message)
+        return True
+
+    # 1) subject button -> محاضرات / سكاشن
+    for key in subjects:
+        if text == subject_label(key):
+            nav[chat_id] = {"subject": key, "page": 0}
+            await show_branches(message, key)
+            return True
+
+    # 2) branch button -> the files
+    for key, label in BRANCHES.items():
+        if text == label:
+            subject = state.get("subject")
+            if subject and index and index.peek(key, subject):
+                nav[chat_id] = {"subject": subject, "branch": key, "page": 0}
+                await show_items(message, key, subject)
+                return True
+            if index and index.subject_keys(key):
+                nav[chat_id] = {"branch": key, "page": 0}
+                await show_subjects(message, key)
+                return True
+            await message.reply_text(
+                f"{branch_label(key)} — مفيش ملفات لسه.", reply_markup=kb_main_reply()
+            )
+            return True
+
+    if text == BACK_LABEL:
+        if state.get("subject") and state.get("branch"):
+            nav[chat_id] = {"subject": state["subject"], "page": 0}
+            await show_branches(message, state["subject"])
+        else:
+            nav.pop(chat_id, None)
+            await show_main_menu(message)
+        return True
+
+    subject = state.get("subject")
+    branch = state.get("branch")
+    if subject and branch:
+        entries = item_entries(branch, subject)
+        if text in (NEXT_LABEL, PREV_LABEL):
+            step = 1 if text == NEXT_LABEL else -1
+            page = max(0, state.get("page", 0) + step)
+            nav[chat_id] = {"subject": subject, "branch": branch, "page": page}
+            await show_items(message, branch, subject, page)
+            return True
+        for number, label in entries:
+            if text == label:
+                await send_study_file(message, context, branch, subject, number)
+                return True
+
+    # 3) no menu state (older keyboard, restart): a file name typed by hand still
+    # finds its file when it is unique in the library.
+    hits = []
+    if index:
+        for branch_key in index.branch_keys():
+            for subject_key in index.subject_keys(branch_key):
+                for number, label in item_entries(branch_key, subject_key):
+                    if text == label:
+                        hits.append((branch_key, subject_key, number))
+    if len(hits) == 1:
+        branch_key, subject_key, number = hits[0]
+        nav[chat_id] = {"subject": subject_key, "branch": branch_key, "page": 0}
+        await send_study_file(message, context, branch_key, subject_key, number)
+        return True
+    if len(hits) > 1:
+        await message.reply_text(
+            "فيه أكتر من ملف بنفس الاسم. اختار المادة الأول 👇",
+            reply_markup=kb_main_reply(),
+        )
+        return True
+    return False
 
 
 async def on_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -413,7 +682,7 @@ async def on_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not files_allowed(update):
         await update.message.reply_text(FILES_CLOSED_TEXT)
         return
-    await show_files_menu(update.message)
+    await show_main_menu(update.message)
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -430,15 +699,17 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if data == "F:main":
         pending.pop(chat_id, None)
+        nav.pop(chat_id, None)
         await query.edit_message_text(
-            f"{BOT_NAME} — ملفات الدراسة:\nاختار القسم:", reply_markup=kb_main()
+            f"{BOT_NAME} — ملفات الدراسة:\nاختار القسم:",
+            reply_markup=kb_main(),
         )
         return
 
     if parts[1] == "b" and len(parts) == 3:
         branch = parts[2]
         await query.edit_message_text(
-            f"{BRANCHES[branch]} — اختار المادة:", reply_markup=kb_subjects(branch)
+            f"{branch_label(branch)} — اختار المادة:", reply_markup=kb_subjects(branch)
         )
         return
 
@@ -447,12 +718,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         markup = kb_items(branch, subject)
         if len(markup.inline_keyboard) == 1:
             await query.edit_message_text(
-                f"{BRANCHES[branch]} / {SUBJECT_NAME[subject]} — مفيش ملفات مرفوعة لسه.",
+                f"{branch_label(branch)} / {subject_label(subject)} — مفيش ملفات مرفوعة لسه.",
                 reply_markup=markup,
             )
             return
         await query.edit_message_text(
-            f"{BRANCHES[branch]} / {SUBJECT_NAME[subject]} — اختار الملف:",
+            f"{branch_label(branch)} / {subject_label(subject)} — اختار الملف:",
             reply_markup=markup,
         )
         return
@@ -469,7 +740,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await context.bot.send_document(
             chat_id=chat_id,
             document=item["fid"],
-            caption=f"{BRANCHES[branch]} · {SUBJECT_NAME[subject]} · {item.get('name', number)}",
+            caption=f"{branch_label(branch)} · {subject_label(subject)} · {item.get('name', number)}",
         )
         return
 
@@ -481,7 +752,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         branch = parts[2]
         pending[chat_id]["branch"] = branch
         await query.edit_message_text(
-            f"{BRANCHES[branch]} — اختار المادة:",
+            f"{branch_label(branch)} — اختار المادة:",
             reply_markup=kb_subjects(branch, upload=True),
         )
         return
@@ -494,7 +765,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         branch, subject = parts[2], parts[3]
         state["branch"], state["subject"] = branch, subject
         await query.edit_message_text(
-            f"{BRANCHES[branch]} / {SUBJECT_NAME[subject]} — رقم الملف كام؟",
+            f"{branch_label(branch)} / {subject_label(subject)} — رقم الملف كام؟",
             reply_markup=kb_numbers(branch, subject),
         )
         return
@@ -510,8 +781,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         pending.pop(chat_id, None)
         log.info("stored %s/%s/%s for chat %s", branch, subject, number, chat_id)
         await query.edit_message_text(
-            f"تمام ✅\n{BRANCHES[branch]} / {SUBJECT_NAME[subject]} / رقم {number}",
-            reply_markup=kb_main(),
+            f"تمام ✅\n{branch_label(branch)} / {subject_label(subject)} / رقم {number}",
+        )
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="القائمة تحت 👇",
+            reply_markup=kb_main_reply(),
         )
         return
 
@@ -557,10 +832,8 @@ async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         f"أهلًا! أنا {BOT_NAME} 🤖\n"
         "اتكلم معايا بأي حاجة، وأنا فاكر اللي قلته قبل كده في نفس المحادثة.\n"
-        "وعندك مكتبة ملفات الدراسة تحت 👇",
-        reply_markup=InlineKeyboardMarkup(
-            [[InlineKeyboardButton(FILES_HINT, callback_data="F:main")]]
-        ),
+        "ومكتبة ملفات الدراسة تحت 👇",
+        reply_markup=kb_main_reply(),
     )
 
 
@@ -578,16 +851,20 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if not update.message or not update.message.text:
         return
+    user_text = update.message.text.strip()
+    if not user_text:
+        return
     if not allowed(update):
         await update.message.reply_text(
             "الشات الذكي خاص بحسام 🙏\nلو عايز ملفات الدراسة اضغط /files"
         )
         return
 
-    chat_id = update.effective_chat.id
-    user_text = update.message.text.strip()[:4000]
-    if not user_text:
+    if files_allowed(update) and await handle_menu_text(update, context, user_text):
         return
+
+    chat_id = update.effective_chat.id
+    user_text = user_text[:4000]
 
     async with chat_locks[chat_id]:
         try:
@@ -618,13 +895,18 @@ async def health_server() -> None:
     """Tiny HTTP server so free hosts see an open port (polling mode only)."""
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        request = b""
         try:
-            await asyncio.wait_for(reader.read(1024), timeout=5)
+            request = await asyncio.wait_for(reader.read(1024), timeout=5)
         except Exception:
             pass
-        body = b"ok"
+        path = b"/"
+        parts = request.split(b" ")
+        if len(parts) > 1:
+            path = parts[1]
+        body = BUILD_VERSION.encode() if path.startswith(b"/version") else b"ok"
         writer.write(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: "
             + str(len(body)).encode()
             + b"\r\nConnection: close\r\n\r\n"
             + body

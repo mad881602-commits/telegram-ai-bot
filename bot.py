@@ -27,6 +27,7 @@ Env vars:
 """
 
 import asyncio
+import hashlib
 import io
 import json
 import logging
@@ -53,8 +54,11 @@ from telegram.ext import (
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s | %(message)s", level=logging.INFO
 )
-# httpx logs full request URLs at INFO, which can contain Telegram's bot token.
-logging.getLogger("httpx").setLevel(logging.WARNING)
+# httpx and httpcore log full request URLs at INFO, and every Telegram API
+# URL contains the bot token, so keep those libraries quiet: the token must
+# never reach the host's log stream.
+for _noisy in ("httpx", "httpcore", "urllib3"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 log = logging.getLogger("tgbot")
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
@@ -998,12 +1002,19 @@ def main() -> None:
 
     app = build_app()
     if WEBHOOK_URL:
+        # Never put the bot token in the webhook path: the host logs every
+        # request path, which would publish the token in the deploy logs.
+        # A value derived from the token (so it rotates with it) plus
+        # Telegram's secret header keeps the endpoint private.
+        webhook_path = hashlib.sha256(f"webhook-path:{TELEGRAM_TOKEN}".encode()).hexdigest()[:40]
+        webhook_secret = hashlib.sha256(f"webhook-secret:{TELEGRAM_TOKEN}".encode()).hexdigest()[:32]
         log.info("starting in webhook mode at %s", WEBHOOK_URL)
         app.run_webhook(
             listen="0.0.0.0",
             port=PORT,
-            url_path=TELEGRAM_TOKEN,
-            webhook_url=f"{WEBHOOK_URL}/{TELEGRAM_TOKEN}",
+            url_path=webhook_path,
+            webhook_url=f"{WEBHOOK_URL}/{webhook_path}",
+            secret_token=webhook_secret,
             drop_pending_updates=False,
         )
     else:
